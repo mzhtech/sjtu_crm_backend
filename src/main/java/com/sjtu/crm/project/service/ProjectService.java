@@ -2,8 +2,10 @@ package com.sjtu.crm.project.service;
 
 import com.sjtu.crm.common.BadRequestException;
 import com.sjtu.crm.common.ResourceNotFoundException;
+import com.sjtu.crm.project.domain.AttachmentCategory;
 import com.sjtu.crm.project.domain.OutputStatus;
 import com.sjtu.crm.project.domain.OutputType;
+import com.sjtu.crm.project.domain.ProjectAttachment;
 import com.sjtu.crm.project.domain.ProjectDailyReport;
 import com.sjtu.crm.project.domain.ProjectMember;
 import com.sjtu.crm.project.domain.ProjectOutput;
@@ -13,6 +15,7 @@ import com.sjtu.crm.project.domain.ProjectWeeklyReport;
 import com.sjtu.crm.project.domain.ResearchProject;
 import com.sjtu.crm.project.domain.StageStatus;
 import com.sjtu.crm.project.domain.StageType;
+import com.sjtu.crm.project.dto.AttachmentResponse;
 import com.sjtu.crm.project.dto.DailyReportRequest;
 import com.sjtu.crm.project.dto.DailyReportResponse;
 import com.sjtu.crm.project.dto.MemberRequest;
@@ -21,24 +24,39 @@ import com.sjtu.crm.project.dto.OutputRequest;
 import com.sjtu.crm.project.dto.OutputResponse;
 import com.sjtu.crm.project.dto.ProjectRequest;
 import com.sjtu.crm.project.dto.ProjectResponse;
+import com.sjtu.crm.project.dto.ProjectStatsResponse;
 import com.sjtu.crm.project.dto.StageRequest;
 import com.sjtu.crm.project.dto.StageResponse;
 import com.sjtu.crm.project.dto.WeeklyReportRequest;
 import com.sjtu.crm.project.dto.WeeklyReportResponse;
+import com.sjtu.crm.project.repository.ProjectAttachmentRepository;
 import com.sjtu.crm.project.repository.ProjectDailyReportRepository;
 import com.sjtu.crm.project.repository.ProjectMemberRepository;
 import com.sjtu.crm.project.repository.ProjectOutputRepository;
 import com.sjtu.crm.project.repository.ProjectStageRepository;
 import com.sjtu.crm.project.repository.ProjectWeeklyReportRepository;
 import com.sjtu.crm.project.repository.ResearchProjectRepository;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
+import org.springframework.web.multipart.MultipartFile;
 
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 @Service
 @Transactional
@@ -50,19 +68,28 @@ public class ProjectService {
     private final ProjectOutputRepository outputRepository;
     private final ProjectDailyReportRepository dailyReportRepository;
     private final ProjectWeeklyReportRepository weeklyReportRepository;
+    private final ProjectAttachmentRepository attachmentRepository;
+
+    @Value("${app.upload.storage-dir:./uploads}")
+    private String uploadStorageDir;
+
+    @Value("${app.upload.max-file-size-bytes:52428800}")
+    private Long maxFileSizeBytes;
 
     public ProjectService(ResearchProjectRepository projectRepository,
                           ProjectMemberRepository memberRepository,
                           ProjectStageRepository stageRepository,
                           ProjectOutputRepository outputRepository,
                           ProjectDailyReportRepository dailyReportRepository,
-                          ProjectWeeklyReportRepository weeklyReportRepository) {
+                          ProjectWeeklyReportRepository weeklyReportRepository,
+                          ProjectAttachmentRepository attachmentRepository) {
         this.projectRepository = projectRepository;
         this.memberRepository = memberRepository;
         this.stageRepository = stageRepository;
         this.outputRepository = outputRepository;
         this.dailyReportRepository = dailyReportRepository;
         this.weeklyReportRepository = weeklyReportRepository;
+        this.attachmentRepository = attachmentRepository;
     }
 
     @Transactional(readOnly = true)
@@ -73,6 +100,54 @@ public class ProjectService {
     @Transactional(readOnly = true)
     public ProjectResponse getProject(Long id) {
         return ProjectResponse.detailFrom(getProjectEntity(id));
+    }
+
+    @Transactional(readOnly = true)
+    public ProjectStatsResponse getProjectStats() {
+        List<ResearchProject> projects = projectRepository.findAll();
+        ProjectStatsResponse response = new ProjectStatsResponse();
+        response.totalProjects = Long.valueOf(projects.size());
+        response.statusCounts = new LinkedHashMap<String, Long>();
+        for (ProjectStatus status : ProjectStatus.values()) {
+            response.statusCounts.put(status.name(), 0L);
+        }
+
+        BigDecimal plannedBudget = BigDecimal.ZERO;
+        BigDecimal usedBudget = BigDecimal.ZERO;
+        BigDecimal expectedPersonMonths = BigDecimal.ZERO;
+        BigDecimal usedPersonMonths = BigDecimal.ZERO;
+        long outputCount = 0L;
+
+        for (ResearchProject project : projects) {
+            String statusName = project.getStatus() == null ? ProjectStatus.DEMAND_SUBMITTED.name() : project.getStatus().name();
+            response.statusCounts.put(statusName, response.statusCounts.get(statusName) + 1L);
+
+            BigDecimal budget = zeroIfNull(project.getBudgetAmount());
+            plannedBudget = plannedBudget.add(budget);
+            usedBudget = usedBudget.add(budget.multiply(BigDecimal.valueOf(nullToZero(project.getProgressPercent())))
+                    .divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP));
+            expectedPersonMonths = expectedPersonMonths.add(zeroIfNull(project.getExpectedPersonMonths()));
+            usedPersonMonths = usedPersonMonths.add(zeroIfNull(project.getUsedPersonMonths()));
+            outputCount = outputCount + (project.getOutputs() == null ? 0 : project.getOutputs().size());
+        }
+
+        long overdueStageCount = 0L;
+        LocalDate today = LocalDate.now();
+        for (ProjectStage stage : stageRepository.findAll()) {
+            if (stage.getPlannedDate() != null
+                    && stage.getPlannedDate().isBefore(today)
+                    && stage.getStatus() != StageStatus.DONE) {
+                overdueStageCount++;
+            }
+        }
+
+        response.plannedBudgetAmount = plannedBudget;
+        response.usedBudgetAmount = usedBudget;
+        response.expectedPersonMonths = expectedPersonMonths;
+        response.usedPersonMonths = usedPersonMonths;
+        response.overdueStageCount = overdueStageCount;
+        response.outputCount = outputCount;
+        return response;
     }
 
     public ProjectResponse createProject(ProjectRequest request) {
@@ -91,7 +166,83 @@ public class ProjectService {
 
     public void deleteProject(Long id) {
         ResearchProject project = getProjectEntity(id);
+        for (ProjectAttachment attachment : attachmentRepository.findByProjectId(id)) {
+            deleteAttachmentFile(attachment);
+            attachmentRepository.delete(attachment);
+        }
         projectRepository.delete(project);
+    }
+
+    @Transactional(readOnly = true)
+    public List<AttachmentResponse> listAttachments(Long projectId, AttachmentCategory category) {
+        ensureProjectExists(projectId);
+        List<ProjectAttachment> attachments = category == null
+                ? attachmentRepository.findByProjectIdOrderByCreatedAtDescIdDesc(projectId)
+                : attachmentRepository.findByProjectIdAndCategoryOrderByCreatedAtDescIdDesc(projectId, category);
+        List<AttachmentResponse> responses = new ArrayList<AttachmentResponse>();
+        for (ProjectAttachment attachment : attachments) {
+            responses.add(AttachmentResponse.from(attachment));
+        }
+        return responses;
+    }
+
+    public AttachmentResponse storeAttachment(Long projectId,
+                                              AttachmentCategory category,
+                                              String relatedType,
+                                              Long relatedId,
+                                              MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new BadRequestException("file must not be empty");
+        }
+        if (maxFileSizeBytes != null && file.getSize() > maxFileSizeBytes.longValue()) {
+            throw new BadRequestException("file is too large");
+        }
+
+        ResearchProject project = getProjectEntity(projectId);
+        String originalName = cleanFileName(file.getOriginalFilename());
+        String extension = "";
+        int dotIndex = originalName.lastIndexOf('.');
+        if (dotIndex >= 0) {
+            extension = originalName.substring(dotIndex);
+        }
+
+        String storedName = UUID.randomUUID().toString().replace("-", "") + extension;
+        Path projectDir = Paths.get(uploadStorageDir).toAbsolutePath().normalize().resolve(String.valueOf(projectId));
+        Path target = projectDir.resolve(storedName).normalize();
+        if (!target.startsWith(projectDir)) {
+            throw new BadRequestException("invalid file name");
+        }
+
+        try {
+            Files.createDirectories(projectDir);
+            Files.copy(file.getInputStream(), target, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException ex) {
+            throw new BadRequestException("failed to store file");
+        }
+
+        ProjectAttachment attachment = new ProjectAttachment();
+        attachment.setProject(project);
+        attachment.setCategory(category == null ? AttachmentCategory.PROJECT : category);
+        attachment.setRelatedType(trimToNull(relatedType));
+        attachment.setRelatedId(relatedId);
+        attachment.setOriginalName(originalName);
+        attachment.setStoredName(storedName);
+        attachment.setStoragePath(target.toString());
+        attachment.setContentType(trimToNull(file.getContentType()));
+        attachment.setSizeBytes(file.getSize());
+        return AttachmentResponse.from(attachmentRepository.save(attachment));
+    }
+
+    @Transactional(readOnly = true)
+    public ProjectAttachment getAttachment(Long projectId, Long attachmentId) {
+        return attachmentRepository.findByIdAndProjectId(attachmentId, projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("attachment not found: " + attachmentId));
+    }
+
+    public void deleteAttachment(Long projectId, Long attachmentId) {
+        ProjectAttachment attachment = getAttachment(projectId, attachmentId);
+        deleteAttachmentFile(attachment);
+        attachmentRepository.delete(attachment);
     }
 
     @Transactional(readOnly = true)
@@ -355,6 +506,35 @@ public class ProjectService {
         report.setSummary(trimToNull(request.summary));
         report.setRisk(trimToNull(request.risk));
         report.setNextWeekPlan(trimToNull(request.nextWeekPlan));
+    }
+
+    private BigDecimal zeroIfNull(BigDecimal value) {
+        return value == null ? BigDecimal.ZERO : value;
+    }
+
+    private int nullToZero(Integer value) {
+        return value == null ? 0 : value.intValue();
+    }
+
+    private String cleanFileName(String value) {
+        String name = StringUtils.hasText(value) ? value.trim() : "attachment";
+        name = name.replace("\\", "_").replace("/", "_");
+        if (name.length() > 180) {
+            int dotIndex = name.lastIndexOf('.');
+            String extension = dotIndex >= 0 ? name.substring(dotIndex) : "";
+            name = name.substring(0, Math.min(160, name.length())) + extension;
+        }
+        return name;
+    }
+
+    private void deleteAttachmentFile(ProjectAttachment attachment) {
+        if (!StringUtils.hasText(attachment.getStoragePath())) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(Paths.get(attachment.getStoragePath()));
+        } catch (IOException ignored) {
+        }
     }
 
     private void validateProjectCodeForCreate(String projectCode) {

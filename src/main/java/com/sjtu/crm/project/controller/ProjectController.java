@@ -2,7 +2,10 @@ package com.sjtu.crm.project.controller;
 
 import com.sjtu.crm.common.ApiResponse;
 import com.sjtu.crm.common.PageResponse;
+import com.sjtu.crm.project.domain.AttachmentCategory;
+import com.sjtu.crm.project.domain.ProjectAttachment;
 import com.sjtu.crm.project.domain.ProjectStatus;
+import com.sjtu.crm.project.dto.AttachmentResponse;
 import com.sjtu.crm.project.dto.DailyReportRequest;
 import com.sjtu.crm.project.dto.DailyReportResponse;
 import com.sjtu.crm.project.dto.MemberRequest;
@@ -11,16 +14,21 @@ import com.sjtu.crm.project.dto.OutputRequest;
 import com.sjtu.crm.project.dto.OutputResponse;
 import com.sjtu.crm.project.dto.ProjectRequest;
 import com.sjtu.crm.project.dto.ProjectResponse;
+import com.sjtu.crm.project.dto.ProjectStatsResponse;
 import com.sjtu.crm.project.dto.StageRequest;
 import com.sjtu.crm.project.dto.StageResponse;
 import com.sjtu.crm.project.dto.WeeklyReportRequest;
 import com.sjtu.crm.project.dto.WeeklyReportResponse;
 import com.sjtu.crm.project.service.ProjectService;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.web.PageableDefault;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -31,8 +39,13 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 import javax.validation.Valid;
+import java.io.UnsupportedEncodingException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Paths;
 import java.util.List;
 
 @RestController
@@ -54,6 +67,11 @@ public class ProjectController {
         return ApiResponse.ok(PageResponse.from(page));
     }
 
+    @GetMapping("/stats")
+    public ApiResponse<ProjectStatsResponse> getProjectStats() {
+        return ApiResponse.ok(projectService.getProjectStats());
+    }
+
     @PostMapping
     public ResponseEntity<ApiResponse<ProjectResponse>> createProject(@Valid @RequestBody ProjectRequest request) {
         return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.ok(projectService.createProject(request)));
@@ -73,6 +91,42 @@ public class ProjectController {
     @DeleteMapping("/{projectId}")
     public ApiResponse<Void> deleteProject(@PathVariable Long projectId) {
         projectService.deleteProject(projectId);
+        return ApiResponse.ok("deleted", null);
+    }
+
+    @GetMapping("/{projectId}/attachments")
+    public ApiResponse<List<AttachmentResponse>> listAttachments(@PathVariable Long projectId,
+                                                                 @RequestParam(required = false) AttachmentCategory category) {
+        return ApiResponse.ok(projectService.listAttachments(projectId, category));
+    }
+
+    @PostMapping(value = "/{projectId}/attachments", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResponseEntity<ApiResponse<AttachmentResponse>> uploadAttachment(@PathVariable Long projectId,
+                                                                            @RequestParam(required = false) AttachmentCategory category,
+                                                                            @RequestParam(required = false) String relatedType,
+                                                                            @RequestParam(required = false) Long relatedId,
+                                                                            @RequestParam("file") MultipartFile file) {
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(ApiResponse.ok(projectService.storeAttachment(projectId, category, relatedType, relatedId, file)));
+    }
+
+    @GetMapping("/{projectId}/attachments/{attachmentId}/download")
+    public ResponseEntity<Resource> downloadAttachment(@PathVariable Long projectId,
+                                                       @PathVariable Long attachmentId) {
+        ProjectAttachment attachment = projectService.getAttachment(projectId, attachmentId);
+        FileSystemResource resource = new FileSystemResource(Paths.get(attachment.getStoragePath()).toFile());
+        String contentType = attachment.getContentType() == null
+                ? MediaType.APPLICATION_OCTET_STREAM_VALUE
+                : attachment.getContentType();
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(contentType))
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename*=UTF-8''" + encodeFileName(attachment.getOriginalName()))
+                .body(resource);
+    }
+
+    @DeleteMapping("/{projectId}/attachments/{attachmentId}")
+    public ApiResponse<Void> deleteAttachment(@PathVariable Long projectId, @PathVariable Long attachmentId) {
+        projectService.deleteAttachment(projectId, attachmentId);
         return ApiResponse.ok("deleted", null);
     }
 
@@ -194,5 +248,13 @@ public class ProjectController {
     public ApiResponse<Void> deleteWeeklyReport(@PathVariable Long projectId, @PathVariable Long reportId) {
         projectService.deleteWeeklyReport(projectId, reportId);
         return ApiResponse.ok("deleted", null);
+    }
+
+    private String encodeFileName(String fileName) {
+        try {
+            return URLEncoder.encode(fileName, StandardCharsets.UTF_8.name()).replace("+", "%20");
+        } catch (UnsupportedEncodingException ex) {
+            return fileName;
+        }
     }
 }
